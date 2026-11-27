@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use nhttp::{Request, Response, StatusCode, StreamRequest};
 use serde::Deserialize;
@@ -22,6 +23,12 @@ use crate::logging;
 
 const VALID_PROCESSORS: [&str; 3] = ["image", "audio", "video"];
 const VALID_VIDEO_MODES: [&str; 3] = ["extract_audio", "extract_keyframes", "transcode"];
+
+/// Maximum silence between consecutive chunks on a streaming upload.
+/// `post_stream` bypasses nhttp's `read_timeout` and `TimedIo` suppresses
+/// `idle_timeout` while a handler is in flight, so the upload loop owns this
+/// deadline directly to stop a stalled client from pinning a permit forever.
+const UPLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Deserialize)]
 pub struct ProcessRequest {
@@ -47,7 +54,15 @@ fn bad(message: impl Into<String>) -> Response {
 
 // ─── upload ──────────────────────────────────────────────────────────────
 
-pub async fn upload(state: Shared, mut request: StreamRequest) -> Response {
+pub async fn upload(state: Shared, request: StreamRequest) -> Response {
+    upload_with_chunk_timeout(state, request, UPLOAD_CHUNK_TIMEOUT).await
+}
+
+async fn upload_with_chunk_timeout(
+    state: Shared,
+    mut request: StreamRequest,
+    chunk_timeout: Duration,
+) -> Response {
     let filename = request
         .header("x-original-filename")
         .map(|v| {
@@ -89,15 +104,23 @@ pub async fn upload(state: Shared, mut request: StreamRequest) -> Response {
     let mut written: u64 = 0;
     loop {
         // `next_chunk` yields DATA frames only and `Ok(None)` is the clean end of
-        // the body; the cap is ours to enforce because the transport never
-        // buffers a streaming request.
-        let chunk = match request.body.next_chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(e) => {
+        // the body; both the byte cap and the stall deadline are ours because
+        // `post_stream` bypasses nhttp's buffered-body limits.
+        let chunk = match tokio::time::timeout(chunk_timeout, request.body.next_chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
                 drop(file);
                 discard_upload(&dir);
                 return bad(format!("upload stream failed: {e}"));
+            }
+            Err(_) => {
+                drop(file);
+                discard_upload(&dir);
+                return crate::fail(
+                    StatusCode::REQUEST_TIMEOUT,
+                    format!("upload stalled: no data received within {chunk_timeout:?}"),
+                );
             }
         };
         written += chunk.len() as u64;
@@ -659,4 +682,146 @@ fn internal(message: &str) -> Response {
 
 fn unavailable(message: &str) -> Response {
     crate::fail(StatusCode::SERVICE_UNAVAILABLE, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Instant;
+    use tokio::sync::oneshot;
+
+    fn test_state(root: &Path) -> Shared {
+        let assets_dir = root.join("assets");
+        let uploads_dir = root.join("uploads");
+        let jobs_dir = root.join("jobs");
+        std::fs::create_dir_all(&uploads_dir).unwrap();
+        let config = crate::Config {
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            max_file_size_bytes: 1024 * 1024,
+            cache_dir: root.to_path_buf(),
+            assets_dir: assets_dir.clone(),
+            uploads_dir,
+            jobs_dir: jobs_dir.clone(),
+            workers: 1,
+            allowed_input: util::PathList {
+                all: true,
+                roots: Vec::new(),
+            },
+            allowed_output: util::PathList {
+                all: true,
+                roots: Vec::new(),
+            },
+            ttl_seconds: 3600,
+            cache_max_bytes: 10 * 1024 * 1024,
+            source: "test".to_string(),
+            log_level: logging::Level::Info,
+            logs_dir: root.join("logs"),
+            log_retention_days: 1,
+            warnings: Vec::new(),
+        };
+        let assets = crate::assets::AssetCache::open(&assets_dir.to_string_lossy()).unwrap();
+        let jobs = crate::jobs::JobStore::open(jobs_dir, 1).unwrap();
+        Arc::new(AppState {
+            started: Instant::now(),
+            config,
+            assets,
+            jobs,
+            engines: crate::engines::Engines::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn stalled_upload_times_out_with_408_and_cleans_up_temp_dir() {
+        let root = std::env::temp_dir().join(format!("nmedia-upload-test-{}", util::id()));
+        let state = test_state(&root);
+        let router = nhttp::Router::new().post_stream(
+            "/v1/upload",
+            |state: Shared, req: StreamRequest| async move {
+                upload_with_chunk_timeout(state, req, Duration::from_millis(150)).await
+            },
+        );
+        let bound = nhttp::Server::bind(
+            nhttp::ServerConfig {
+                bind: "127.0.0.1".to_string(),
+                port: 0,
+                ..nhttp::ServerConfig::default()
+            },
+            router,
+            state.clone(),
+        )
+        .unwrap();
+        let addr = bound.local_addr();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let _ = bound
+                .serve_until(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+
+        // 1. Stalled upload: declare 100 bytes, send 5, then go silent.
+        let stalled_reply = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .write_all(
+                    b"POST /v1/upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Original-Filename: stalled.bin\r\nContent-Length: 100\r\n\r\nhello",
+                )
+                .unwrap();
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            buf
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            stalled_reply.starts_with("HTTP/1.1 408"),
+            "expected 408 Request Timeout, got:\n{stalled_reply}"
+        );
+        assert!(
+            stalled_reply.contains("upload stalled"),
+            "expected stall message in body, got:\n{stalled_reply}"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(&state.config.uploads_dir)
+            .unwrap()
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "stalled upload directory was not cleaned up: {leftover:?}"
+        );
+
+        // 2. Complete upload still succeeds on the same route.
+        let ok_reply = tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .write_all(
+                    b"POST /v1/upload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Original-Filename: ok.bin\r\nContent-Length: 5\r\n\r\nhello",
+                )
+                .unwrap();
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            buf
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            ok_reply.starts_with("HTTP/1.1 200"),
+            "expected 200 OK, got:\n{ok_reply}"
+        );
+        assert!(ok_reply.contains("\"size\":5"), "got:\n{ok_reply}");
+
+        let _ = stop_tx.send(());
+        let _ = server_task.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
