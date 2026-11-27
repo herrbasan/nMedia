@@ -10,48 +10,37 @@
 //! Compatibility kept: the `{ success, data }` envelope, `data.service.endpoints`,
 //! `data.service.features`, `?section=` subsetting, and every endpoint's path.
 
-use std::sync::Arc;
-
-use axum::extract::{Query, State};
-use axum::Json;
-use serde::Deserialize;
+use nhttp::{Request, Response, StatusCode};
 
 use crate::health;
-use crate::AppState;
+use crate::Shared;
 
-#[derive(Debug, Deserialize)]
-pub struct CapabilitiesQuery {
-    #[serde(default)]
-    section: Option<String>,
-    /// Accepted for compatibility with callers that still ask for a module
-    /// slice. There is nothing to slice any more — the answer is the unified tree.
-    #[serde(default)]
-    module: Option<String>,
-}
-
-pub async fn capabilities(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<CapabilitiesQuery>,
-) -> Json<serde_json::Value> {
-    let _ = &query.module;
+pub async fn capabilities(state: Shared, request: &Request) -> Response {
+    // Accepted for compatibility with callers that still ask for a module slice.
+    // There is nothing to slice any more — the answer is the unified tree.
+    let _ = request.query_param("module");
+    let section = request.query_param("section");
 
     // A section used to be sliced out of a fully assembled tree — endpoints,
     // features, health, every encoder list — with the rest thrown away. Build
     // only what was asked for; a section answers with that part of the tree.
-    match query.section.as_deref() {
+    match section.as_deref() {
         Some("endpoints") => crate::ok(endpoints()),
         Some("features") => crate::ok(features(&state)),
         Some("health") => crate::ok(health::snapshot(&state)),
         Some("config") => crate::ok(config(&state)),
-        Some(other) => Json(serde_json::json!({
-            "success": false,
-            "error": format!("unknown section '{other}' — one of: endpoints, features, health, config"),
-        })),
+        Some(other) => crate::json(
+            StatusCode::OK,
+            serde_json::json!({
+                "success": false,
+                "error": format!("unknown section '{other}' — one of: endpoints, features, health, config"),
+            }),
+        ),
         None => crate::ok(serde_json::json!({ "service": build(&state) })),
     }
 }
 
-fn build(state: &AppState) -> serde_json::Value {
+fn build(state: &crate::AppState) -> serde_json::Value {
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "implementation": "nmedia-server (Rust port, unified)",
@@ -85,7 +74,7 @@ fn build(state: &AppState) -> serde_json::Value {
     })
 }
 
-fn config(state: &AppState) -> serde_json::Value {
+fn config(state: &crate::AppState) -> serde_json::Value {
     serde_json::json!({
         "maxFileSizeBytes": state.config.max_file_size_bytes,
         "maxFileSizeMb": state.config.max_file_size_bytes / (1024 * 1024),
@@ -114,7 +103,7 @@ fn path_list(list: &crate::util::PathList) -> Vec<String> {
 /// One processor registry. `available` is the honest field a caller should read;
 /// `engine` names what would run the ops, so a missing binary is visible before a
 /// job is queued rather than after it fails.
-fn features(state: &AppState) -> serde_json::Value {
+fn features(state: &crate::AppState) -> serde_json::Value {
     let ffmpeg = state.engines.ffmpeg.is_some();
     // The probed engine, not a fresh filesystem probe: /v1/capabilities must
     // describe the binary that will actually render.
@@ -169,6 +158,7 @@ fn features(state: &AppState) -> serde_json::Value {
 
 const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("GET", "/health", "Health check with processor readiness"),
+    ("GET", "/metrics", "Connection and request counters from the shared HTTP core"),
     ("POST", "/v1/upload", "Stream raw binary upload. Returns fileId"),
     ("POST", "/v1/process", "Start processing from fileId or input_path. Returns jobId"),
     ("GET", "/v1/jobs", "List all jobs"),

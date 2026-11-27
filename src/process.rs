@@ -1,6 +1,6 @@
 //! `POST /v1/upload` and `POST /v1/process`, plus the job executor they feed.
 //!
-//! Uploads stream from the request body to disk with our own byte cap â€” a
+//! Uploads stream from the request body to disk with our own byte cap — a
 //! buffered `Bytes` extractor would hold a 2 GB limit in RAM. Processing is
 //! admitted against a bounded worker pool (429 when full), runs off the request
 //! thread, and reports through the job store.
@@ -8,21 +8,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use nhttp::{Request, Response, StatusCode, StreamRequest};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
-use tokio_stream::StreamExt;
 
 use crate::assets::{self, AssetMeta};
 use crate::ffmpeg::{self, AudioOptions, VideoOptions};
 use crate::image_processor::{self, ImageOptions};
 use crate::util;
-use crate::AppState;
+use crate::{AppState, Shared};
+use crate::logging;
 
 const VALID_PROCESSORS: [&str; 3] = ["image", "audio", "video"];
 const VALID_VIDEO_MODES: [&str; 3] = ["extract_audio", "extract_keyframes", "transcode"];
@@ -46,23 +42,14 @@ pub struct ProcessRequest {
 }
 
 fn bad(message: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({ "success": false, "error": message.into() })),
-    )
-        .into_response()
+    crate::fail(StatusCode::BAD_REQUEST, message)
 }
 
-// â”€â”€â”€ upload â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── upload ──────────────────────────────────────────────────────────────
 
-pub async fn upload(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Body,
-) -> Response {
-    let filename = headers
-        .get("x-original-filename")
-        .and_then(|v| v.to_str().ok())
+pub async fn upload(state: Shared, mut request: StreamRequest) -> Response {
+    let filename = request
+        .header("x-original-filename")
         .map(|v| {
             Path::new(v)
                 .file_name()
@@ -71,20 +58,20 @@ pub async fn upload(
         })
         .unwrap_or_else(|| "upload.bin".into());
 
-    if let Some(length) = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-    {
+    // A declared length is refused before a byte is written; an undeclared
+    // (chunked) body is enforced chunk by chunk below.
+    let declared = request
+        .header("content-length")
+        .and_then(|v| v.parse::<u64>().ok());
+    if let Some(length) = declared {
         if length > state.config.max_file_size_bytes {
-            return (
+            return crate::fail(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": format!("upload is {length} bytes, over the {} byte limit", state.config.max_file_size_bytes),
-                })),
-            )
-                .into_response();
+                format!(
+                    "upload is {length} bytes, over the {} byte limit",
+                    state.config.max_file_size_bytes
+                ),
+            );
         }
     }
 
@@ -100,10 +87,13 @@ pub async fn upload(
     };
 
     let mut written: u64 = 0;
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(c) => c,
+    loop {
+        // `next_chunk` yields DATA frames only and `Ok(None)` is the clean end of
+        // the body; the cap is ours to enforce because the transport never
+        // buffers a streaming request.
+        let chunk = match request.body.next_chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
             Err(e) => {
                 drop(file);
                 discard_upload(&dir);
@@ -114,14 +104,13 @@ pub async fn upload(
         if written > state.config.max_file_size_bytes {
             drop(file);
             discard_upload(&dir);
-            return (
+            return crate::fail(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": format!("upload exceeded the {} byte limit", state.config.max_file_size_bytes),
-                })),
-            )
-                .into_response();
+                format!(
+                    "upload exceeded the {} byte limit",
+                    state.config.max_file_size_bytes
+                ),
+            );
         }
         if let Err(e) = file.write_all(&chunk).await {
             drop(file);
@@ -143,28 +132,49 @@ pub async fn upload(
         "size": written,
         "contentType": util::mime_for_ext(&util::ext_of(&path)),
     }))
-    .into_response()
 }
 
-// â”€â”€â”€ process â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── process ─────────────────────────────────────────────────────────────
 
-pub async fn process(
-    State(state): State<Arc<AppState>>,
-    Json(request): Json<ProcessRequest>,
-) -> Response {
-    match validate(&state, &request) {
-        Ok((input, options, output_path)) => start(state, request, input, options, output_path).await,
+pub async fn process(state: Shared, request: &Request) -> Response {
+    let body: ProcessRequest = match crate::json_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    match start(state, body).await {
+        Ok((job_id, processor)) => crate::ok(serde_json::json!({
+            "jobId": job_id,
+            "status": "queued",
+            "processor": processor,
+            "progress": 0,
+            "progressUrl": format!("/v1/jobs/{job_id}/progress"),
+        })),
         Err(response) => response,
     }
 }
 
+/// Validate and admit a job. `Ok` carries the identity the caller's envelope
+/// needs; `Err` is the finished rejection. Both the modern route and the legacy
+/// task adapter go through here, so there is exactly one admission path.
+// `Response` is large because it owns a body and headers; the error path *is* the
+// reply, so boxing it would allocate to satisfy a lint.
+#[allow(clippy::result_large_err)]
+pub async fn start(
+    state: Shared,
+    request: ProcessRequest,
+) -> Result<(String, String), Response> {
+    let (input, options, output_path) = validate(&state, &request)?;
+    admit(state, request, input, options, output_path).await
+}
+
+#[allow(clippy::result_large_err)]
 fn validate(
     state: &AppState,
     request: &ProcessRequest,
 ) -> Result<(InputRef, Value, Option<PathBuf>), Response> {
     if !VALID_PROCESSORS.contains(&request.processor.as_str()) {
         return Err(bad(format!(
-            "invalid processor '{}' â€” one of: {}",
+            "invalid processor '{}' — one of: {}",
             request.processor,
             VALID_PROCESSORS.join(", ")
         )));
@@ -180,7 +190,7 @@ fn validate(
     if let Some(mode) = &request.mode {
         if !VALID_VIDEO_MODES.contains(&mode.as_str()) {
             return Err(bad(format!(
-                "invalid video mode '{mode}' â€” one of: {}",
+                "invalid video mode '{mode}' — one of: {}",
                 VALID_VIDEO_MODES.join(", ")
             )));
         }
@@ -223,10 +233,10 @@ fn validate(
             }
         }
     }
-    if request.processor == "audio" || (request.processor == "video" && request.mode.as_deref() == Some("extract_audio")) {
-        if ffmpeg::ffmpeg_path().is_none() {
-            return Err(unavailable("ffmpeg not found: set NMEDIA_FFMPEG or put ffmpeg on PATH"));
-        }
+    let ffmpeg_only = request.processor == "audio"
+        || (request.processor == "video" && request.mode.as_deref() == Some("extract_audio"));
+    if ffmpeg_only && ffmpeg::ffmpeg_path().is_none() {
+        return Err(unavailable("ffmpeg not found: set NMEDIA_FFMPEG or put ffmpeg on PATH"));
     }
     if request.processor == "video" && ffmpeg::ffmpeg_path().is_none() {
         return Err(unavailable("ffmpeg not found: set NMEDIA_FFMPEG or put ffmpeg on PATH"));
@@ -237,11 +247,10 @@ fn validate(
             // Only an id this service minted names an upload; anything else is a
             // path, not a name, and must never reach the join below.
             if !crate::util::is_valid_id(file_id) {
-                return Err((
+                return Err(crate::fail(
                     StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({ "success": false, "error": format!("unknown fileId: {file_id}") })),
-                )
-                    .into_response());
+                    format!("unknown fileId: {file_id}"),
+                ));
             }
             let path = state.config.uploads_dir.join(file_id);
             let found = std::fs::read_dir(&path)
@@ -252,11 +261,10 @@ fn validate(
             match found {
                 Some(p) => InputRef::Path(p),
                 None => {
-                    return Err((
+                    return Err(crate::fail(
                         StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": format!("unknown fileId: {file_id}") })),
-                    )
-                        .into_response())
+                        format!("unknown fileId: {file_id}"),
+                    ))
                 }
             }
         }
@@ -292,13 +300,13 @@ enum InputRef {
     Path(PathBuf),
 }
 
-async fn start(
-    state: Arc<AppState>,
+async fn admit(
+    state: Shared,
     request: ProcessRequest,
     input: InputRef,
     options: Value,
     output_path: Option<PathBuf>,
-) -> Response {
+) -> Result<(String, String), Response> {
     let InputRef::Path(input_path) = input;
     let input_label = input_path.to_string_lossy().to_string();
 
@@ -311,17 +319,13 @@ async fn start(
     {
         Ok(pair) => pair,
         Err(()) => {
-            return (
+            return Err(crate::fail(
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": format!(
-                        "worker pool is full ({} concurrent jobs) - retry when a job finishes or poll /v1/jobs/active",
-                        state.jobs.capacity()
-                    ),
-                })),
-            )
-                .into_response()
+                format!(
+                    "worker pool is full ({} concurrent jobs) - retry when a job finishes or poll /v1/jobs/active",
+                    state.jobs.capacity()
+                ),
+            ))
         }
     };
 
@@ -344,14 +348,7 @@ async fn start(
         .await;
     });
 
-    crate::ok(serde_json::json!({
-        "jobId": job.id,
-        "status": "queued",
-        "processor": request.processor,
-        "progress": 0,
-        "progressUrl": format!("/v1/jobs/{}/progress", job.id),
-    }))
-    .into_response()
+    Ok((job.id, request.processor))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -450,10 +447,12 @@ fn publish(source: &Path, destination: &Path) -> Result<(), String> {
         // The temp file lives in the caller's own output tree, which nothing else
         // sweeps, so a failed cleanup has to be visible.
         if let Err(cleanup) = std::fs::remove_file(&temp) {
-            tracing::warn!(
-                temp = %temp.display(),
-                error = %cleanup,
-                "failed to remove publish temp file"
+            logging::warn_meta(
+                "process",
+                "failed to remove publish temp file",
+                logging::Meta::new()
+                    .field("temp", temp.display().to_string())
+                    .field("error", cleanup.to_string()),
             );
         }
         format!("cannot move into place at {}: {e}", destination.display())
@@ -464,7 +463,13 @@ fn publish(source: &Path, destination: &Path) -> Result<(), String> {
 /// bytes nobody enumerates, so it is reported rather than discarded.
 fn discard_upload(dir: &std::path::Path) {
     if let Err(e) = std::fs::remove_dir_all(dir) {
-        tracing::warn!(dir = %dir.display(), error = %e, "aborted upload left on disk");
+        logging::warn_meta(
+            "process",
+            "aborted upload left on disk",
+            logging::Meta::new()
+                .field("dir", dir.display().to_string())
+                .field("error", e.to_string()),
+        );
     }
 }
 enum Produced {
@@ -482,7 +487,14 @@ fn store(state: &AppState, produced: Produced, job_id: &str) -> Result<(Option<S
     match produced {
         Produced::Directory(path) => {
             let count = std::fs::read_dir(&path).map(|rd| rd.count()).unwrap_or(0);
-            tracing::info!(job = job_id, dir = %path.display(), frames = count, "keyframes written");
+            logging::info_meta(
+                "process",
+                "keyframes written",
+                logging::Meta::new()
+                    .field("job", job_id)
+                    .field("dir", path.display().to_string())
+                    .field("frames", count),
+            );
             Ok((None, path))
         }
         Produced::Asset { mut meta, bytes, file } => {
@@ -504,7 +516,7 @@ fn store(state: &AppState, produced: Produced, job_id: &str) -> Result<(Option<S
     }
 }
 
-// â”€â”€â”€ per-processor work â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── per-processor work ──────────────────────────────────────────────────
 
 async fn process_image(
     state: &AppState,
@@ -642,17 +654,9 @@ async fn process_video(
 }
 
 fn internal(message: &str) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "success": false, "error": message })),
-    )
-        .into_response()
+    crate::fail(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
 fn unavailable(message: &str) -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({ "success": false, "error": message })),
-    )
-        .into_response()
+    crate::fail(StatusCode::SERVICE_UNAVAILABLE, message)
 }

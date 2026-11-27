@@ -6,16 +6,15 @@
 //! `details` says *why* a lane is not ready instead of leaving a bare word, and
 //! `implementation` names the port so a caller can tell which service answered.
 
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
-use axum::Json;
+use nhttp::{Response, StatusCode};
 
-use crate::AppState;
+use crate::{AppState, Shared};
+use crate::logging;
 
-pub async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(snapshot(&state))
+pub async fn health(state: Shared) -> Response {
+    crate::json(StatusCode::OK, snapshot(&state))
 }
 
 pub fn snapshot(state: &AppState) -> serde_json::Value {
@@ -90,7 +89,11 @@ fn rfc3339_now() -> String {
         Ok(elapsed) => elapsed.as_secs(),
         // A pre-1970 clock makes every timestamp a plausible-looking lie; say so.
         Err(e) => {
-            tracing::warn!(?e, "system clock is before UNIX_EPOCH; checkedAt is not meaningful");
+            logging::warn_meta(
+                "health",
+                "system clock is before UNIX_EPOCH; checkedAt is not meaningful",
+                logging::Meta::new().field("error", e.to_string()),
+            );
             0
         }
     };

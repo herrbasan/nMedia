@@ -19,17 +19,15 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use nhttp::{Bytes, Request, Response, SseEvent, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::util;
-use crate::AppState;
+use crate::Shared;
+use crate::logging;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,7 +99,11 @@ impl JobStore {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
-                    tracing::warn!("skipping unreadable job directory entry: {e}");
+                    logging::warn_meta(
+                        "jobs",
+                        "skipping unreadable job directory entry",
+                        logging::Meta::new().field("error", e.to_string()),
+                    );
                     continue;
                 }
             };
@@ -110,7 +112,11 @@ impl JobStore {
             }
             let Ok(text) = fs::read_to_string(entry.path()) else { continue };
             let Ok(mut job) = serde_json::from_str::<Job>(&text) else {
-                tracing::warn!("skipping unreadable job record {}", entry.path().display());
+                logging::warn_meta(
+                    "jobs",
+                    "skipping unreadable job record",
+                    logging::Meta::new().field("path", entry.path().display().to_string()),
+                );
                 continue;
             };
             if !job.terminal() {
@@ -130,11 +136,13 @@ impl JobStore {
     /// have told a caller "completed" while disk still holds "processing".
     fn save(&self, job: &Job) {
         if let Err(e) = self.persist(job) {
-            tracing::error!(
-                job = %job.id,
-                status = %job.status,
-                error = %e,
-                "job state reached memory but not disk"
+            logging::error_meta(
+                "jobs",
+                "job state reached memory but not disk",
+                logging::Meta::new()
+                    .field("job", job.id.clone())
+                    .field("status", job.status.clone())
+                    .field("error", e.to_string()),
             );
         }
     }
@@ -405,37 +413,33 @@ impl JobStore {
 
 // ─── routes ──────────────────────────────────────────────────────────────
 
-pub async fn list_jobs(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+pub async fn list_jobs(state: Shared) -> Response {
     let jobs = state.jobs.list(false, 200);
     crate::ok(serde_json::json!({ "jobs": jobs, "count": jobs.len() }))
 }
 
-pub async fn list_active(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+pub async fn list_active(state: Shared) -> Response {
     let jobs = state.jobs.list(true, 200);
     crate::ok(serde_json::json!({ "jobs": jobs, "count": jobs.len() }))
 }
 
-pub async fn get_job(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    match state.jobs.get(&id) {
-        Some(job) => crate::ok(job).into_response(),
-        None => not_found(&id),
+pub async fn get_job(state: Shared, request: &Request) -> Response {
+    let id = crate::param(request, "id");
+    match state.jobs.get(id) {
+        Some(job) => crate::ok(job),
+        None => not_found(id),
     }
 }
 
-pub async fn cancel_job(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    match state.jobs.cancel(&id) {
-        Some(job) => crate::ok(job).into_response(),
+pub async fn cancel_job(state: Shared, request: &Request) -> Response {
+    let id = crate::param(request, "id");
+    match state.jobs.cancel(id) {
+        Some(job) => crate::ok(job),
         // None means the job reached a terminal state between cancel()'s status
         // read and its transition — the job exists, so answer with its final state.
-        None => match state.jobs.get(&id) {
-            Some(job) => crate::ok(job).into_response(),
-            None => not_found(&id),
+        None => match state.jobs.get(id) {
+            Some(job) => crate::ok(job),
+            None => not_found(id),
         },
     }
 }
@@ -444,56 +448,77 @@ pub async fn cancel_job(
 /// late (or reconnects) still learns the terminal state, and the stream **ends**
 /// on that event instead of holding a connection open forever. A lagging receiver
 /// gets a `lagged` event rather than silently missing the ending.
-pub async fn progress(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<
-    Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>>,
-    Response,
-> {
+pub async fn progress(state: Shared, request: &Request) -> Response {
+    let id = crate::param(request, "id").to_string();
     // Subscribe before reading the snapshot: an ending that lands between the two
     // would otherwise be missed and the stream would hang on a job already done.
     let mut rx = state.jobs.subscribe();
     let Some(job) = state.jobs.get(&id) else {
-        return Err(not_found(&id));
+        return not_found(&id);
     };
     let first = serde_json::to_string(&job).unwrap_or_default();
     let already_terminal = job.terminal();
     let job_id = id.clone();
 
-    let stream = async_stream::stream! {
-        yield Ok(Event::default().event("job").data(first));
+    let (tx, out) = tokio::sync::mpsc::channel::<Bytes>(16);
+    tokio::spawn(async move {
+        if tx
+            .send(SseEvent::new(first).event("job").encode())
+            .await
+            .is_err()
+        {
+            return;
+        }
         if already_terminal {
             return;
         }
+        // A comment frame every 15 s keeps proxies and nPM's log tail from
+        // treating a quiet job as a dead connection.
+        let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+        keepalive.tick().await;
         loop {
-            match rx.recv().await {
-                Ok(update) if update.id == job_id => {
-                    let terminal = update.terminal();
-                    let payload = serde_json::to_string(&update).unwrap_or_default();
-                    yield Ok(Event::default().event("job").data(payload));
-                    if terminal {
+            tokio::select! {
+                _ = keepalive.tick() => {
+                    if tx.send(Bytes::from_static(b":\n\n")).await.is_err() {
                         break;
                     }
                 }
-                Ok(_) => continue,
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    yield Ok(Event::default().event("lagged").data(skipped.to_string()));
+                received = rx.recv() => match received {
+                    Ok(update) if update.id == job_id => {
+                        let terminal = update.terminal();
+                        let payload = serde_json::to_string(&update).unwrap_or_default();
+                        if tx
+                            .send(SseEvent::new(payload).event("job").encode())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if terminal {
+                            break;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        if tx
+                            .send(SseEvent::new(skipped.to_string()).event("lagged").encode())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
-    };
+    });
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    Response::sse(out)
 }
 
 fn not_found(id: &str) -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({ "success": false, "error": format!("job not found: {id}") })),
-    )
-        .into_response()
+    crate::fail(StatusCode::NOT_FOUND, format!("job not found: {id}"))
 }
 
 #[cfg(test)]

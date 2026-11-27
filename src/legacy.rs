@@ -5,16 +5,12 @@
 //! socket. The job API is the one worth keeping. The synchronous routes are thin
 //! wrappers over the same processors (same code, no second implementation), and
 //! `/v1/tasks*` is an adapter over the job store so a caller that only knows tasks
-//! keeps working. `/v1/ws` is refused by name â€” SSE carries progress, and a
+//! keeps working. `/v1/ws` is refused by name — SSE carries progress, and a
 //! half-built socket would be worse than an honest 501.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use nhttp::{Request, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -22,17 +18,14 @@ use crate::assets;
 use crate::ffmpeg;
 use crate::image_processor::{self, ImageOptions};
 use crate::process::ProcessRequest;
-use crate::AppState;
+use crate::util;
+use crate::{AppState, Shared};
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(serde_json::json!({ "success": false, "error": message.into() })),
-    )
-        .into_response()
+    crate::fail(status, message)
 }
 
-// â”€â”€â”€ synchronous legacy processing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── synchronous legacy processing ───────────────────────────────────────
 
 // The legacy image routes are a DIFFERENT contract from /v1/process: consumers
 // (mcp_server's image, chart and vision agents) post raw base64 and read the
@@ -86,18 +79,24 @@ fn inline_reply(processed: &image_processor::Processed) -> Response {
     // FLAT on purpose: the consumers read top-level `base64`/`width`/`height`.
     // A `{data:{…}}` wrapper would hand them `undefined` while still looking
     // like a 200.
-    Json(serde_json::json!({
-        "success": true,
-        "base64": crate::util::base64_encode(&processed.bytes),
-        "format": format_token(processed.ext),
-        "width": processed.width,
-        "height": processed.height,
-        "mime": processed.mime,
-    }))
-    .into_response()
+    crate::json(
+        StatusCode::OK,
+        serde_json::json!({
+            "success": true,
+            "base64": crate::util::base64_encode(&processed.bytes),
+            "format": format_token(processed.ext),
+            "width": processed.width,
+            "height": processed.height,
+            "mime": processed.mime,
+        }),
+    )
 }
 
-pub async fn image(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+pub async fn image(state: Shared, request: &Request) -> Response {
+    let body: Value = match crate::json_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     let mut opts = match options_from_body(&body) {
         Ok(opts) => opts,
         Err(e) => return fail(StatusCode::BAD_REQUEST, e),
@@ -152,7 +151,7 @@ pub async fn image(State(state): State<Arc<AppState>>, Json(body): Json<Value>) 
                 // A path/fileId caller that did not ask for inline data gets an
                 // asset, which is what the modern routes promise.
                 match store_processed(&state, processed) {
-                    Ok(saved) => crate::ok(saved).into_response(),
+                    Ok(saved) => crate::ok(saved),
                     Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
                 }
             }
@@ -165,7 +164,11 @@ pub async fn image(State(state): State<Arc<AppState>>, Json(body): Json<Value>) 
 /// Crop: the consumer sends a normalised rectangle against the *displayed* image
 /// and reads `crops[0]`. One rectangle in, one element out — the array is a shape
 /// to preserve, not a batch API.
-pub async fn image_crop(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+pub async fn image_crop(state: Shared, request: &Request) -> Response {
+    let body: Value = match crate::json_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     let mut opts = match options_from_body(&body) {
         Ok(opts) => opts,
         Err(e) => return fail(StatusCode::BAD_REQUEST, e),
@@ -205,17 +208,19 @@ pub async fn image_crop(State(state): State<Arc<AppState>>, Json(body): Json<Val
 
     let work = state.config.cache_dir.join("work");
     match tokio::task::spawn_blocking(move || image_processor::process(&source, &opts, &work)).await {
-        Ok(Ok(processed)) => Json(serde_json::json!({
-            "success": true,
-            "crops": [{
-                "base64": crate::util::base64_encode(&processed.bytes),
-                "format": format_token(processed.ext),
-                "width": processed.width,
-                "height": processed.height,
-                "mime": processed.mime,
-            }],
-        }))
-        .into_response(),
+        Ok(Ok(processed)) => crate::json(
+            StatusCode::OK,
+            serde_json::json!({
+                "success": true,
+                "crops": [{
+                    "base64": crate::util::base64_encode(&processed.bytes),
+                    "format": format_token(processed.ext),
+                    "width": processed.width,
+                    "height": processed.height,
+                    "mime": processed.mime,
+                }],
+            }),
+        ),
         Ok(Err(e)) => fail(StatusCode::UNPROCESSABLE_ENTITY, e),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, format!("image worker panicked: {e}")),
     }
@@ -260,7 +265,7 @@ fn crop_rect(crop: &Value, width: u32, height: u32) -> Result<crate::image_proce
 }
 
 /// base64 (raw or data URI) or a path/fileId, in that order of preference.
-async fn read_source(state: &Arc<AppState>, body: &Value) -> Result<Vec<u8>, Response> {
+async fn read_source(state: &Shared, body: &Value) -> Result<Vec<u8>, Response> {
     if let Some(encoded) = body.get("base64").and_then(|v| v.as_str()) {
         let payload = match encoded.find("base64,") {
             Some(index) => &encoded[index + 7..],
@@ -313,34 +318,36 @@ fn store_processed(
         .map_err(|e| format!("cannot store asset: {e}"))
 }
 
-pub async fn audio(State(state): State<Arc<AppState>>, Json(request): Json<ProcessRequest>) -> Response {
-    legacy_av(state, request, "audio").await
+pub async fn audio(state: Shared, request: &Request) -> Response {
+    let body: ProcessRequest = match crate::json_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    legacy_av(state, body, "audio").await
 }
 
-pub async fn video(State(state): State<Arc<AppState>>, Json(request): Json<ProcessRequest>) -> Response {
-    legacy_av(state, request, "video").await
+pub async fn video(state: Shared, request: &Request) -> Response {
+    let body: ProcessRequest = match crate::json_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    legacy_av(state, body, "video").await
 }
 
-async fn legacy_av(state: Arc<AppState>, request: ProcessRequest, processor: &str) -> Response {
+async fn legacy_av(state: Shared, request: ProcessRequest, processor: &str) -> Response {
     // Synchronous legacy routes reuse the job machinery and wait for the ending,
     // so there is exactly one execution path.
-    let body = crate::process::process(State(state.clone()), Json(ProcessRequest { processor: processor.into(), ..request })).await;
-    let status = body.status();
-    let bytes = match axum::body::to_bytes(body.into_body(), usize::MAX).await {
-        Ok(b) => b,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot read job response: {e}")),
-    };
-    if status != StatusCode::OK {
-        return (status, bytes).into_response();
-    }
-    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let job_id = parsed
-        .get("data")
-        .and_then(|d| d.get("jobId"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let Some(job_id) = job_id else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "job was admitted but no id came back");
+    let job_id = match crate::process::start(
+        state.clone(),
+        ProcessRequest {
+            processor: processor.into(),
+            ..request
+        },
+    )
+    .await
+    {
+        Ok((job_id, _processor)) => job_id,
+        Err(response) => return response,
     };
 
     // Poll the record: the record is the authority, not the event stream.
@@ -348,7 +355,7 @@ async fn legacy_av(state: Arc<AppState>, request: ProcessRequest, processor: &st
         if let Some(job) = state.jobs.get(&job_id) {
             if job.terminal() {
                 return match job.status.as_str() {
-                    "completed" => crate::ok(job).into_response(),
+                    "completed" => crate::ok(job),
                     _ => fail(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         job.error.unwrap_or_else(|| format!("job {}", job.status)),
@@ -361,7 +368,7 @@ async fn legacy_av(state: Arc<AppState>, request: ProcessRequest, processor: &st
     fail(StatusCode::GATEWAY_TIMEOUT, format!("job {job_id} did not finish within 15 minutes"))
 }
 
-// â”€â”€â”€ probes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── probes ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 pub struct ProbeBody {
@@ -371,15 +378,23 @@ pub struct ProbeBody {
     pub file_id: Option<String>,
 }
 
-pub async fn audio_probe(State(state): State<Arc<AppState>>, Json(body): Json<ProbeBody>) -> Response {
+pub async fn audio_probe(state: Shared, request: &Request) -> Response {
+    let body: ProbeBody = match crate::json_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     probe(state, body).await
 }
 
-pub async fn video_probe(State(state): State<Arc<AppState>>, Json(body): Json<ProbeBody>) -> Response {
+pub async fn video_probe(state: Shared, request: &Request) -> Response {
+    let body: ProbeBody = match crate::json_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
     probe(state, body).await
 }
 
-async fn probe(state: Arc<AppState>, body: ProbeBody) -> Response {
+async fn probe(state: Shared, body: ProbeBody) -> Response {
     let path = match resolve_any(&state, body.file_id, body.input_path).await {
         Ok(path) => path,
         Err(e) => {
@@ -395,7 +410,7 @@ async fn probe(state: Arc<AppState>, body: ProbeBody) -> Response {
         Err(e) => return fail(StatusCode::FORBIDDEN, e),
     };
     match ffmpeg::probe(&path).await {
-        Ok(value) => crate::ok(value).into_response(),
+        Ok(value) => crate::ok(value),
         Err(e) => fail(StatusCode::UNPROCESSABLE_ENTITY, e),
     }
 }
@@ -441,23 +456,15 @@ async fn resolve_any(
     input_path.map(PathBuf::from).ok_or(ResolveError::Missing)
 }
 
-// â”€â”€â”€ utilities â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-
-#[derive(Debug, Deserialize)]
-pub struct ThumbQuery {
-    #[serde(default)]
-    pub format: Option<String>,
-    #[serde(default)]
-    pub width: Option<u32>,
-}
+// ─── utilities ───────────────────────────────────────────────────────────
 
 /// Best effort: images get a real thumbnail; anything else is refused with the
 /// reason instead of returning a broken image.
-pub async fn thumbnail(
-    State(state): State<Arc<AppState>>,
-    AxumPath(relative): AxumPath<String>,
-    Query(query): Query<ThumbQuery>,
-) -> Response {
+pub async fn thumbnail(state: Shared, request: &Request) -> Response {
+    // The transport keeps path segments raw, exactly as they arrived; a caller
+    // that percent-encoded a Windows path expects it decoded before it names a
+    // file, so the tail is decoded here rather than in the router.
+    let relative = util::percent_decode_path(crate::param(request, "path"));
     let path = match resolve_any(&state, None, Some(relative)).await {
         Ok(path) => path,
         Err(e) => return fail(StatusCode::BAD_REQUEST, e.message("a file path is required")),
@@ -471,8 +478,14 @@ pub async fn thumbnail(
     if !path.is_file() {
         return fail(StatusCode::NOT_FOUND, format!("no such file: {}", path.display()));
     }
-    let width = query.width.unwrap_or(320).clamp(16, 2048);
-    let format = query.format.unwrap_or_else(|| "png".into());
+    let width = request
+        .query_param("width")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(320)
+        .clamp(16, 2048);
+    let format = request
+        .query_param("format")
+        .unwrap_or_else(|| "png".into());
     let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot read: {e}")),
@@ -484,11 +497,7 @@ pub async fn thumbnail(
     };
     let work = state.config.cache_dir.join("work");
     match tokio::task::spawn_blocking(move || image_processor::process(&bytes, &opts, &work)).await {
-        Ok(Ok(p)) => (
-            [(axum::http::header::CONTENT_TYPE, p.mime)],
-            p.bytes,
-        )
-            .into_response(),
+        Ok(Ok(p)) => Response::bytes(StatusCode::OK, p.mime, p.bytes),
         Ok(Err(e)) => fail(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("thumbnail needs an image: {e}"),
@@ -498,8 +507,9 @@ pub async fn thumbnail(
 }
 
 /// Static metadata: image dimensions when it decodes, ffprobe's JSON otherwise.
-pub async fn info(State(state): State<Arc<AppState>>, AxumPath(relative): AxumPath<String>) -> Response {
-    let path = PathBuf::from(&relative);
+pub async fn info(state: Shared, request: &Request) -> Response {
+    // Same reasoning as `thumbnail`: the wildcard tail is raw on the wire.
+    let path = PathBuf::from(util::percent_decode_path(crate::param(request, "path")));
     let path = match state.config.allowed_input.check_existing(&path, "file") {
         Ok(p) => p,
         Err(e) => return fail(StatusCode::FORBIDDEN, e),
@@ -548,12 +558,11 @@ pub async fn info(State(state): State<Arc<AppState>>, AxumPath(relative): AxumPa
                 "height": height,
                 "size": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
                 "path": path.to_string_lossy(),
-            }))
-            .into_response();
+            }));
         }
     }
     match ffmpeg::probe(&path).await {
-        Ok(value) => crate::ok(value).into_response(),
+        Ok(value) => crate::ok(value),
         Err(e) => fail(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("not an image and ffprobe could not read it: {e}"),
@@ -561,33 +570,16 @@ pub async fn info(State(state): State<Arc<AppState>>, AxumPath(relative): AxumPa
     }
 }
 
-// â”€â”€â”€ /v1/tasks adapter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── /v1/tasks adapter ───────────────────────────────────────────────────
 
-pub async fn create_task(
-    State(state): State<Arc<AppState>>,
-    Json(request): Json<ProcessRequest>,
-) -> Response {
-    let response = crate::process::process(State(state), Json(request)).await;
-    let status = response.status();
-    let bytes = match axum::body::to_bytes(response.into_body(), usize::MAX).await {
-        Ok(b) => b,
-        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot read response: {e}")),
+pub async fn create_task(state: Shared, request: &Request) -> Response {
+    let body: ProcessRequest = match crate::json_body(request) {
+        Ok(body) => body,
+        Err(response) => return response,
     };
-    if status != StatusCode::OK {
-        return (status, bytes).into_response();
-    }
-    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    // An empty id is a task nobody can poll: fail like legacy_av does.
-    let job_id = parsed
-        .get("data")
-        .and_then(|d| d.get("jobId"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let Some(job_id) = job_id else {
-        return fail(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "job was admitted but no id came back",
-        );
+    let (job_id, _processor) = match crate::process::start(state, body).await {
+        Ok(pair) => pair,
+        Err(response) => return response,
     };
     crate::ok(serde_json::json!({
         "taskId": job_id,
@@ -595,15 +587,14 @@ pub async fn create_task(
         "status": "queued",
         "note": "task ids and job ids are the same identity in this service",
     }))
-    .into_response()
 }
 
-pub async fn list_tasks(State(state): State<Arc<AppState>>) -> Response {
+pub async fn list_tasks(state: Shared) -> Response {
     let jobs = state.jobs.list(false, 200);
-    crate::ok(serde_json::json!({ "tasks": jobs, "count": jobs.len() })).into_response()
+    crate::ok(serde_json::json!({ "tasks": jobs, "count": jobs.len() }))
 }
 
-pub async fn task_stats(State(state): State<Arc<AppState>>) -> Response {
+pub async fn task_stats(state: Shared) -> Response {
     let jobs = state.jobs.list(false, 500);
     let count = |name: &str| jobs.iter().filter(|j| j.status == name).count();
     crate::ok(serde_json::json!({
@@ -616,18 +607,19 @@ pub async fn task_stats(State(state): State<Arc<AppState>>) -> Response {
         "active": state.jobs.active_count(),
         "capacity": state.jobs.capacity(),
     }))
-    .into_response()
 }
 
-pub async fn get_task(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<String>) -> Response {
-    match state.jobs.get(&id) {
-        Some(job) => crate::ok(job).into_response(),
+pub async fn get_task(state: Shared, request: &Request) -> Response {
+    let id = crate::param(request, "id");
+    match state.jobs.get(id) {
+        Some(job) => crate::ok(job),
         None => fail(StatusCode::NOT_FOUND, format!("task not found: {id}")),
     }
 }
 
-pub async fn task_result(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<String>) -> Response {
-    let Some(job) = state.jobs.get(&id) else {
+pub async fn task_result(state: Shared, request: &Request) -> Response {
+    let id = crate::param(request, "id");
+    let Some(job) = state.jobs.get(id) else {
         return fail(StatusCode::NOT_FOUND, format!("task not found: {id}"));
     };
     match job.asset_id.as_deref() {
@@ -636,25 +628,24 @@ pub async fn task_result(State(state): State<Arc<AppState>>, AxumPath(id): AxumP
             "assetId": asset_id,
             "url": format!("/v1/assets/{asset_id}"),
             "status": job.status,
-        }))
-        .into_response(),
+        })),
         None if job.terminal() => fail(
             StatusCode::UNPROCESSABLE_ENTITY,
             job.error.unwrap_or_else(|| format!("job {} produced no asset", job.status)),
         ),
-        None => crate::ok(serde_json::json!({ "taskId": id, "status": job.status, "progress": job.progress }))
-            .into_response(),
+        None => crate::ok(serde_json::json!({ "taskId": id, "status": job.status, "progress": job.progress })),
     }
 }
 
-pub async fn cancel_task(State(state): State<Arc<AppState>>, AxumPath(id): AxumPath<String>) -> Response {
-    match state.jobs.cancel(&id) {
-        Some(job) => crate::ok(job).into_response(),
+pub async fn cancel_task(state: Shared, request: &Request) -> Response {
+    let id = crate::param(request, "id");
+    match state.jobs.cancel(id) {
+        Some(job) => crate::ok(job),
         None => fail(StatusCode::NOT_FOUND, format!("task not found: {id}")),
     }
 }
 
-// â”€â”€â”€ /v1/ws â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── /v1/ws ──────────────────────────────────────────────────────────────
 
 pub async fn websocket_unsupported() -> Response {
     fail(

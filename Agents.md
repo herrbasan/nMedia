@@ -32,8 +32,8 @@ preserved deliberately — consumers were not changed.
 
 ```
 src/
-  main.rs            config (config.json + env) → state → router
-  logging.rs         JSONL main log + session file, per infra_nlogger.md
+  main.rs            config (config.json + env) → state → router (nhttp)
+  logging.rs         thin wrapper over `nlogger`: global handle + call-site vocabulary
   server state       AppState: config, AssetCache, JobStore, Engines
   assets.rs          <cache>/assets/<id>.<ext> + <id>.json sidecar
   jobs.rs            per-job JSON, broadcast SSE, admission, cancellation
@@ -64,6 +64,29 @@ because a consumer builds `data:image/${format}`. Base64 in ⇒ base64 out;
 `{left,top,right,bottom}` and answers `crops: [ … ]` — a single-element array on
 purpose.
 
+## Transport and logging — shared, not owned
+
+HTTP is `nhttp` v0.2.0 (`sse` feature) and logging is `nlogger` v0.1.0
+(`serde_json` feature) — the same two crates every other Rust service in the
+stack uses. There is **no `axum`, no `tower-http`, no `tracing`**:
+
+- Routes are registered on `nhttp::Router`; handlers are plain
+  `Fn(Shared, Request) -> Future<Output = Response>` closures. `/v1/upload` is a
+  streaming route (`post_stream`) so the body is never buffered, and
+  `/v1/assets/:id` returns `Response::stream` (64 KiB chunks, backpressure through
+  the channel) so a video is not read into RAM.
+- `ServerConfig` carries the limits that used to be framework defaults:
+  `max_body_bytes = body_limit_bytes(maxFileSizeMb)` (base64 is 4 bytes per 3
+  raw, plus 1 MiB), `read_timeout = 300 s`, `write_timeout = 300 s`,
+  `built_in_health = false` (our `/health` shape wins) and
+  `built_in_metrics = true` (uniform `GET /metrics` for nPM).
+- Both crates are pinned by **git tag**. A machine that needs to iterate on them
+  drops a git-ignored `.cargo/config.toml` with `[patch."…/nHttp"]` /
+  `[patch."…/nLogger"]` path overrides; without it, the tags are used.
+- `logging.rs` is a `OnceLock` handle plus `info/warn/error/debug` (+ `_meta`
+  variants). The subsystem passed at the call site is what nPM shows as `type`.
+  The JSONL/rolling/stdout-echo convention itself lives in `nlogger`.
+
 ## Where the sharp edges are
 
 - **Deterministic behaviour over convenience:** a failed `output_path` publication
@@ -87,10 +110,15 @@ purpose.
   `backends.chromeSource`. The bundled engine is deliberately ahead of the host's:
   rendering must not change when someone else's updater runs. `chrome-headless-shell`
   is headless by construction and gets no `--headless=` flag.
-- **Buffered bodies are bounded by the file cap, not by axum's 2 MB default.**
+- **Buffered bodies are bounded by the file cap, not by a transport default.**
   Base64 costs 4 bytes per 3 raw, so the limit is `maxFileSizeMb × 4/3 + 1 MiB`
-  (`/v1/capabilities?section=config` → `maxBodyBytes`). Uploads stream and enforce
-  their own cap, so the buffered limit does not apply to them.
+  (`/v1/capabilities?section=config` → `maxBodyBytes`), fed to
+  `nhttp::ServerConfig::max_body_bytes`. Uploads stream and enforce their own
+  cap, so the buffered limit does not apply to them.
+- **Path tails are raw on the wire.** `nhttp` never percent-decodes a path
+  segment, so `/v1/thumbnail/*path` and `/v1/info/*path` decode `%XX` themselves
+  (`util::percent_decode_path`) — a caller that escaped a Windows path still
+  names the file it meant.
 - **HEIC** has no Rust decoder here: ffmpeg decodes it to PPM (measured 4.5×
   faster than the alternatives with identical detail), and it colour-manages
   correctly where Windows WIC does not.

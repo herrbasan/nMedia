@@ -3,6 +3,9 @@
 **/target
 *.pdb
 
+# local cargo source overrides — machine-specific paths to the shared crates
+/.cargo/config.toml
+
 # runtime state — the service creates these next to its config
 cache/
 rust-cache/

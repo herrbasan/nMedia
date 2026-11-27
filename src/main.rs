@@ -11,6 +11,10 @@
 //! so a drop-in swap needs no file change and a process manager can drive it
 //! entirely by environment.
 //!
+//! Transport is the shared [`nhttp`] core and logging is the shared [`nlogger`]
+//! crate — the same two every other service in the stack uses, so limits,
+//! shutdown, metrics and log files behave identically across the ecosystem.
+//!
 //! Engines, not reimplementations (concept §8.1): the `image` crate for images,
 //! ffmpeg for audio/video and HEIC, Chromium for SVG that must match a browser.
 
@@ -31,13 +35,10 @@ mod util;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use nhttp::{Request, Response, Router, Server, ServerConfig, StatusCode, StreamRequest};
 use serde::Deserialize;
-use tower_http::trace::TraceLayer;
 
 use assets::AssetCache;
 use engines::Engines;
@@ -51,6 +52,9 @@ pub struct AppState {
     pub jobs: Arc<JobStore>,
     pub engines: Engines,
 }
+
+/// The state every handler clones into its own task.
+pub type Shared = Arc<AppState>;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -72,7 +76,7 @@ pub struct Config {
     /// Where the values came from, reported by `/health`.
     pub source: String,
     /// Logging, per the ecosystem convention (infra_nlogger.md).
-    pub log_level: tracing::Level,
+    pub log_level: logging::Level,
     pub logs_dir: PathBuf,
     pub log_retention_days: u64,
     /// Config keys we did not understand — reported at startup, never ignored silently.
@@ -321,25 +325,26 @@ impl Config {
     }
 }
 
-fn parse_level(value: Option<&str>, warnings: &mut Vec<String>) -> tracing::Level {
+fn parse_level(value: Option<&str>, warnings: &mut Vec<String>) -> logging::Level {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
-        None => tracing::Level::INFO,
+        None => logging::Level::Info,
         Some(level) => match level.as_str() {
-            "debug" | "trace" => tracing::Level::DEBUG,
-            "info" => tracing::Level::INFO,
-            "warn" | "warning" => tracing::Level::WARN,
-            "error" => tracing::Level::ERROR,
+            "debug" | "trace" => logging::Level::Debug,
+            "info" => logging::Level::Info,
+            "warn" | "warning" => logging::Level::Warn,
+            "error" => logging::Level::Error,
             other => {
                 warnings.push(format!(
                     "log level '{other}' is not one of debug|info|warn|error — using info"
                 ));
-                tracing::Level::INFO
+                logging::Level::Info
             }
         },
     }
 }
 
-fn absolute(base: &Path, value: &str) -> String {    let path = PathBuf::from(value);
+fn absolute(base: &Path, value: &str) -> String {
+    let path = PathBuf::from(value);
     if path.is_absolute() {
         path.to_string_lossy().to_string()
     } else {
@@ -368,6 +373,168 @@ where
     }
 }
 
+// ─── the wire ────────────────────────────────────────────────────────────
+
+/// `{ "success": true, "data": … }` — the Node service's envelope.
+pub fn ok<T: serde::Serialize>(data: T) -> Response {
+    json(
+        StatusCode::OK,
+        serde_json::json!({ "success": true, "data": data }),
+    )
+}
+
+pub fn json(status: StatusCode, value: serde_json::Value) -> Response {
+    let body = serde_json::to_vec(&value).expect("a serde_json::Value always serialises");
+    Response::json_raw(status, body)
+}
+
+/// `{ "success": false, "error": … }` — every failure the service owns.
+pub fn fail(status: StatusCode, message: impl Into<String>) -> Response {
+    json(
+        status,
+        serde_json::json!({ "success": false, "error": message.into() }),
+    )
+}
+
+// A `Response` is large because it owns a body and headers; a malformed body's
+// error *is* the reply, so boxing it would allocate to satisfy a lint.
+#[allow(clippy::result_large_err)]
+pub fn json_body<T: serde::de::DeserializeOwned>(request: &Request) -> Result<T, Response> {
+    serde_json::from_slice(&request.body)
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
+}
+
+/// A `:param` of a route that was matched — its presence is guaranteed by the
+/// pattern, so a miss is a routing bug, not client input.
+pub fn param<'a>(request: &'a Request, name: &str) -> &'a str {
+    request
+        .param(name)
+        .unwrap_or_else(|| panic!("route pattern guarantees a ':{name}' segment"))
+}
+
+fn build_router() -> Router<Shared> {
+    Router::new()
+        .get("/health", |state: Shared, _: Request| async move {
+            health::health(state).await
+        })
+        .get(
+            "/v1/capabilities",
+            |state: Shared, request: Request| async move {
+                capabilities::capabilities(state, &request).await
+            },
+        )
+        // Uploads stream and enforce the cap chunk by chunk, so the buffered-body
+        // limit does not apply to them; every JSON route does honour it.
+        .post_stream(
+            "/v1/upload",
+            |state: Shared, request: StreamRequest| async move {
+                process::upload(state, request).await
+            },
+        )
+        .post("/v1/process", |state: Shared, request: Request| async move {
+            process::process(state, &request).await
+        })
+        .post(
+            "/v1/process/image",
+            |state: Shared, request: Request| async move { legacy::image(state, &request).await },
+        )
+        .post(
+            "/v1/process/image/crop",
+            |state: Shared, request: Request| async move {
+                legacy::image_crop(state, &request).await
+            },
+        )
+        .post(
+            "/v1/process/audio",
+            |state: Shared, request: Request| async move { legacy::audio(state, &request).await },
+        )
+        .post(
+            "/v1/process/video",
+            |state: Shared, request: Request| async move { legacy::video(state, &request).await },
+        )
+        .post(
+            "/v1/audio/probe",
+            |state: Shared, request: Request| async move {
+                legacy::audio_probe(state, &request).await
+            },
+        )
+        .post(
+            "/v1/video/probe",
+            |state: Shared, request: Request| async move {
+                legacy::video_probe(state, &request).await
+            },
+        )
+        .get("/v1/jobs", |state: Shared, _: Request| async move {
+            jobs::list_jobs(state).await
+        })
+        .get("/v1/jobs/active", |state: Shared, _: Request| async move {
+            jobs::list_active(state).await
+        })
+        .get("/v1/jobs/:id", |state: Shared, request: Request| async move {
+            jobs::get_job(state, &request).await
+        })
+        .delete("/v1/jobs/:id", |state: Shared, request: Request| async move {
+            jobs::cancel_job(state, &request).await
+        })
+        .get(
+            "/v1/jobs/:id/progress",
+            |state: Shared, request: Request| async move {
+                jobs::progress(state, &request).await
+            },
+        )
+        .post("/v1/tasks", |state: Shared, request: Request| async move {
+            legacy::create_task(state, &request).await
+        })
+        .get("/v1/tasks", |state: Shared, _: Request| async move {
+            legacy::list_tasks(state).await
+        })
+        .get("/v1/tasks/stats", |state: Shared, _: Request| async move {
+            legacy::task_stats(state).await
+        })
+        .get("/v1/tasks/:id", |state: Shared, request: Request| async move {
+            legacy::get_task(state, &request).await
+        })
+        .delete("/v1/tasks/:id", |state: Shared, request: Request| async move {
+            legacy::cancel_task(state, &request).await
+        })
+        .get(
+            "/v1/tasks/:id/result",
+            |state: Shared, request: Request| async move {
+                legacy::task_result(state, &request).await
+            },
+        )
+        .get("/v1/assets", |state: Shared, _: Request| async move {
+            assets::list(state).await
+        })
+        .delete("/v1/assets", |state: Shared, _: Request| async move {
+            assets::clear_all(state).await
+        })
+        .get(
+            "/v1/assets/:id",
+            |state: Shared, request: Request| async move { assets::download(state, &request).await },
+        )
+        .delete(
+            "/v1/assets/:id",
+            |state: Shared, request: Request| async move { assets::delete_one(state, &request).await },
+        )
+        .get(
+            "/v1/assets/:id/metadata",
+            |state: Shared, request: Request| async move { assets::metadata(state, &request).await },
+        )
+        .get(
+            "/v1/thumbnail/*path",
+            |state: Shared, request: Request| async move {
+                legacy::thumbnail(state, &request).await
+            },
+        )
+        .get("/v1/info/*path", |state: Shared, request: Request| async move {
+            legacy::info(state, &request).await
+        })
+        .get("/v1/ws", |_state: Shared, _: Request| async move {
+            legacy::websocket_unsupported().await
+        })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = Config::load()?;
@@ -380,13 +547,15 @@ async fn main() -> anyhow::Result<()> {
         config.log_retention_days,
     )?;
     for warning in &config.warnings {
-        tracing::warn!("{warning}");
+        logging::warn("nmedia", warning);
     }
-    tracing::info!(
-        config = %config.source,
-        ttl = config.ttl_seconds,
-        workers = config.workers,
-        "configuration loaded"
+    logging::info_meta(
+        "nmedia",
+        "configuration loaded",
+        logging::Meta::new()
+            .field("config", config.source.clone())
+            .field("ttl", config.ttl_seconds)
+            .field("workers", config.workers),
     );
     let assets = AssetCache::open(&config.assets_dir.to_string_lossy())?;
     let jobs = JobStore::open(config.jobs_dir.clone(), config.workers)?;
@@ -396,25 +565,39 @@ async fn main() -> anyhow::Result<()> {
     // run, not a claim in a config file.
     let engine_report = Engines::probe();
     match &engine_report.ffmpeg {
-        Some(path) => tracing::info!(
-            ffmpeg = %path.display(),
-            version = engine_report.ffmpeg_version.as_deref().unwrap_or("unknown"),
-            hwaccels = engine_report.hwaccels.len(),
-            hardware_encoders = engine_report.hardware_encoders().len(),
-            "engine ready"
+        Some(path) => logging::info_meta(
+            "engines",
+            "engine ready",
+            logging::Meta::new()
+                .field("ffmpeg", path.display().to_string())
+                .field(
+                    "version",
+                    engine_report.ffmpeg_version.clone().unwrap_or_default(),
+                )
+                .field("hwaccels", engine_report.hwaccels.len())
+                .field("hardwareEncoders", engine_report.hardware_encoders().len()),
         ),
-        None => tracing::warn!("no ffmpeg found — audio, video and HEIC will refuse"),
+        None => logging::warn("engines", "no ffmpeg found — audio, video and HEIC will refuse"),
     }
     match &engine_report.chrome {
-        Some(path) => tracing::info!(
-            chrome = %path.display(),
-            source = engine_report.chrome_source.unwrap_or("unknown"),
-            version = engine_report.chrome_version.as_deref().unwrap_or("unknown"),
-            "browser engine ready"
+        Some(path) => logging::info_meta(
+            "engines",
+            "browser engine ready",
+            logging::Meta::new()
+                .field("chrome", path.display().to_string())
+                .field(
+                    "source",
+                    engine_report.chrome_source.unwrap_or("unknown").to_string(),
+                )
+                .field(
+                    "version",
+                    engine_report.chrome_version.clone().unwrap_or_default(),
+                ),
         ),
-        None => tracing::warn!(
+        None => logging::warn(
+            "engines",
             "no browser engine — SVG falls back to resvg (approximate); \
-             run scripts/fetch-browser.ps1 to ship one"
+             run scripts/fetch-browser.ps1 to ship one",
         ),
     }
 
@@ -422,13 +605,15 @@ async fn main() -> anyhow::Result<()> {
     let capacity = jobs.capacity();
     // JSON media bodies carry the media as base64 — 4/3 of the raw bytes — so a
     // body limit derived from the file cap keeps legacy base64 processing working
-    // without making the router unbounded. axum's default is 2 MB, which rejected
+    // without making the router unbounded. A framework default of 2 MB rejected
     // any real image; that is the limit this replaces.
     let body_limit = body_limit_bytes(config.max_file_size_bytes);
-    tracing::info!(
-        body_limit,
-        max_file_size = config.max_file_size_bytes,
-        "buffered request bodies up to {body_limit} bytes are accepted"
+    logging::info_meta(
+        "nmedia",
+        "buffered request bodies accepted",
+        logging::Meta::new()
+            .field("bodyLimit", body_limit)
+            .field("maxFileSize", config.max_file_size_bytes),
     );
     let state = Arc::new(AppState {
         started: Instant::now(),
@@ -442,62 +627,46 @@ async fn main() -> anyhow::Result<()> {
     // the cache grows until the disk says no.
     retention::spawn(state.clone());
 
-    let app = Router::new()
-        .route("/health", get(health::health))
-        .route("/v1/capabilities", get(capabilities::capabilities))
-        // Uploads stream and enforce the cap chunk by chunk, so the buffered-body
-        // limit does not apply to them; every JSON route does honour it.
-        .route("/v1/upload", post(process::upload))
-        .route("/v1/process", post(process::process))
-        .route("/v1/process/image", post(legacy::image))
-        .route("/v1/process/image/crop", post(legacy::image_crop))
-        .route("/v1/process/audio", post(legacy::audio))
-        .route("/v1/process/video", post(legacy::video))
-        .route("/v1/audio/probe", post(legacy::audio_probe))
-        .route("/v1/video/probe", post(legacy::video_probe))
-        .route("/v1/jobs", get(jobs::list_jobs))
-        .route("/v1/jobs/active", get(jobs::list_active))
-        .route("/v1/jobs/:id", get(jobs::get_job).delete(jobs::cancel_job))
-        .route("/v1/jobs/:id/progress", get(jobs::progress))
-        .route("/v1/tasks", post(legacy::create_task).get(legacy::list_tasks))
-        .route("/v1/tasks/stats", get(legacy::task_stats))
-        .route(
-            "/v1/tasks/:id",
-            get(legacy::get_task).delete(legacy::cancel_task),
-        )
-        .route("/v1/tasks/:id/result", get(legacy::task_result))
-        .route("/v1/assets", get(assets::list).delete(assets::clear_all))
-        .route(
-            "/v1/assets/:id",
-            get(assets::download).delete(assets::delete_one),
-        )
-        .route("/v1/assets/:id/metadata", get(assets::metadata))
-        .route("/v1/thumbnail/*path", get(legacy::thumbnail))
-        .route("/v1/info/*path", get(legacy::info))
-        .route("/v1/ws", get(legacy::websocket_unsupported))
-        .with_state(state)
-        // One limit for every buffered body. The 413 a caller sees now names the
-        // file cap it was measured against instead of a hardcoded 2 MB.
-        .layer(DefaultBodyLimit::max(body_limit))
-        .layer(TraceLayer::new_for_http());
-
-    let listener = tokio::net::TcpListener::bind(bind)
-        .await
+    let server_config = ServerConfig {
+        bind: bind.ip().to_string(),
+        port: bind.port(),
+        max_body_bytes: body_limit,
+        // A base64 body of the full file cap can take a while to arrive; the
+        // idle window is what reaps a stalled keep-alive socket.
+        read_timeout: Duration::from_secs(300),
+        idle_timeout: Duration::from_secs(120),
+        // One write may block for a large asset stream to a slow client.
+        write_timeout: Duration::from_secs(300),
+        shutdown_drain_timeout: Duration::from_secs(10),
+        logger: Some(logging::logger().clone()),
+        // `/health` is ours: consumers parse `status`, `processors` and
+        // `backends`, which the transport's generic answer does not carry.
+        built_in_health: false,
+        built_in_metrics: true,
+        ..ServerConfig::default()
+    };
+    let server = Server::bind(server_config, build_router(), state.clone())
         .map_err(|e| anyhow::anyhow!("cannot bind {bind}: {e}"))?;
-    tracing::info!(bind = %bind, workers = capacity, "nmedia-server listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+    logging::info_meta(
+        "nmedia",
+        "nmedia-server listening",
+        logging::Meta::new()
+            .field("bind", bind.to_string())
+            .field("workers", capacity),
+    );
+    server
+        .serve_until(async {
             let _ = tokio::signal::ctrl_c().await;
             let killed = ffmpeg::kill_all_children();
             if killed > 0 {
-                tracing::info!(killed, "stopped running media children");
+                logging::info_meta(
+                    "ffmpeg",
+                    "stopped running media children",
+                    logging::Meta::new().field("killed", killed),
+                );
             }
         })
-        .await?;
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(())
-}
-
-/// `{ "success": true, "data": … }` — the Node service's envelope.
-pub fn ok<T: serde::Serialize>(data: T) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "success": true, "data": data }))
 }

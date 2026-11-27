@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::AppState;
+use crate::logging;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -38,16 +39,22 @@ pub fn spawn(state: Arc<AppState>) {
             let sweeping = state.clone();
             match tokio::task::spawn_blocking(move || sweep(&sweeping)).await {
                 Ok(report) if report.assets_removed + report.uploads_removed + report.jobs_removed > 0 => {
-                    tracing::info!(
-                        assets = report.assets_removed,
-                        uploads = report.uploads_removed,
-                        jobs = report.jobs_removed,
-                        mb = report.bytes_reclaimed / (1024 * 1024),
-                        "retention sweep"
+                    logging::info_meta(
+                        "retention",
+                        "retention sweep",
+                        logging::Meta::new()
+                            .field("assets", report.assets_removed)
+                            .field("uploads", report.uploads_removed)
+                            .field("jobs", report.jobs_removed)
+                            .field("mb", report.bytes_reclaimed / (1024 * 1024)),
                     );
                 }
                 Ok(_) => {}
-                Err(e) => tracing::error!(error = %e, "retention sweep task failed"),
+                Err(e) => logging::error_meta(
+                    "retention",
+                    "retention sweep task failed",
+                    logging::Meta::new().field("error", e.to_string()),
+                ),
             }
             tokio::time::sleep(interval).await;
         }
@@ -76,7 +83,11 @@ pub fn sweep(state: &AppState) -> SweepReport {
                 // An unreadable mtime is not "infinitely old": stamping the epoch
                 // deletes a file that may have just been written.
                 let Ok(modified) = meta.modified() else {
-                    tracing::debug!(path = %path.display(), "retention: mtime unreadable, skipping");
+                    logging::debug_meta(
+                        "retention",
+                        "mtime unreadable, skipping",
+                        logging::Meta::new().field("path", path.display().to_string()),
+                    );
                     continue;
                 };
                 entries.push((path, meta.len(), modified));
@@ -123,7 +134,11 @@ pub fn sweep(state: &AppState) -> SweepReport {
             let path = entry.path();
             let Ok(meta) = entry.metadata() else { continue };
             let Ok(modified) = meta.modified() else {
-                tracing::debug!(path = %path.display(), "retention: mtime unreadable, skipping");
+                logging::debug_meta(
+                    "retention",
+                    "mtime unreadable, skipping",
+                    logging::Meta::new().field("path", path.display().to_string()),
+                );
                 continue;
             };
             let expired = now
@@ -152,7 +167,11 @@ pub fn sweep(state: &AppState) -> SweepReport {
             // Age first: a running job keeps a recent mtime, so the body is only
             // read for the small expired subset instead of every record.
             let Ok(modified) = meta.modified() else {
-                tracing::debug!(path = %path.display(), "retention: mtime unreadable, skipping");
+                logging::debug_meta(
+                    "retention",
+                    "mtime unreadable, skipping",
+                    logging::Meta::new().field("path", path.display().to_string()),
+                );
                 continue;
             };
             let expired = now

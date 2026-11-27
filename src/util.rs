@@ -93,21 +93,6 @@ pub fn mime_for_ext(ext: &str) -> &'static str {
     }
 }
 
-/// Output extension for a requested format, or `None` when this build cannot
-/// write it. Refusing by name beats writing a PNG with a `.avif` name.
-pub fn ext_for_format(format: &str) -> Option<&'static str> {
-    match format.to_ascii_lowercase().as_str() {
-        "png" => Some("png"),
-        "jpeg" | "jpg" => Some("jpg"),
-        "gif" => Some("gif"),
-        "bmp" => Some("bmp"),
-        "tiff" | "tif" => Some("tiff"),
-        "ico" => Some("ico"),
-        "tga" => Some("tga"),
-        _ => None,
-    }
-}
-
 pub fn ext_of(path: &std::path::Path) -> String {
     path.extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -118,7 +103,7 @@ pub fn ext_of(path: &std::path::Path) -> String {
 /// browser; a dependency for fifteen lines of table lookups is not worth it.
 pub fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b = [
             chunk[0],
@@ -216,6 +201,39 @@ pub fn percent_encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// Percent-decode a raw path tail. `nhttp` hands path segments through exactly
+/// as they arrived on the wire, so a caller that escaped a Windows path
+/// (`C%3A%5C...`) must have it decoded before it names a file — and one that did
+/// not must not be mangled, which is why `+` stays a literal plus here (it is
+/// only a space in a query string).
+pub fn percent_decode_path(raw: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // A caller's bytes, not our invariant: invalid UTF-8 after decoding is
+    // carried lossily rather than turning the request into a 500.
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ─── path allowlist ──────────────────────────────────────────────────────

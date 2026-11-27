@@ -12,18 +12,17 @@ name = "nmedia-server"
 path = "src/main.rs"
 
 [dependencies]
-axum = { version = "0.7", features = ["multipart"] }
+# Transport and logging are shared, not owned: one HTTP core and one logger for
+# the whole stack. `[patch]` in the git-ignored .cargo/config.toml points both at
+# the local working copies.
+nhttp = { git = "https://github.com/herrbasan/nHttp", tag = "v0.2.0", features = ["sse"] }
+nlogger = { git = "https://github.com/herrbasan/nLogger", tag = "v0.1.0", features = ["serde_json"] }
+
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "fs", "signal", "time", "io-util"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
-async-stream = "0.3"
-tower-http = { version = "0.6", features = ["fs", "trace"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Image work: decode with `image`, resize with SIMD, WebP both ways.
 image = "0.25"

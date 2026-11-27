@@ -8,15 +8,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use nhttp::{Bytes, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 use crate::util;
-use crate::AppState;
+use crate::Shared;
+use crate::logging;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,25 +150,29 @@ impl AssetCache {
 
 // ─── routes ──────────────────────────────────────────────────────────────
 
-pub async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let assets = state.assets.list();
-    let count = assets.len();
-    crate::ok(serde_json::json!({ "assets": assets, "count": count }))
+pub async fn list(state: Shared) -> Response {
+    // A directory scan over the whole cache: blocking work, so it runs on the
+    // blocking pool rather than on a reactor thread that serves every request.
+    match nhttp::spawn_blocking(move || state.assets.list()).await {
+        Ok(assets) => {
+            let count = assets.len();
+            crate::ok(serde_json::json!({ "assets": assets, "count": count }))
+        }
+        Err(e) => server_error(&format!("cannot list assets: {e}")),
+    }
 }
 
-pub async fn download(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Response, Response> {
+pub async fn download(state: Shared, request: &Request) -> Response {
+    let id = crate::param(request, "id").to_string();
     let Some(meta) = state.assets.read(&id) else {
-        return Err(not_found(&id));
+        return not_found(&id);
     };
     // Opened before the response is built: a missing or unreadable file is still a
     // clean 500, and only a read that fails *after* streaming starts can truncate.
-    let file = tokio::fs::File::open(state.assets.path_of(&meta))
-        .await
-        .map_err(|e| server_error(&format!("cannot read asset {id}: {e}")))?;
-    let length = meta.size;
+    let file = match tokio::fs::File::open(state.assets.path_of(&meta)).await {
+        Ok(file) => file,
+        Err(e) => return server_error(&format!("cannot read asset {id}: {e}")),
+    };
     // A raw filename in the header is both a 500 (non-ASCII) and an injection
     // surface ('"'), so the plain filename is sanitised to ASCII and the real
     // name rides along in RFC 5987 form.
@@ -190,80 +191,82 @@ pub async fn download(
     // Streamed, not buffered: an asset can be a video, and reading it whole costs
     // file size × concurrent downloads of RSS. The length is stated, so a client
     // can tell a truncated stream from a complete one.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
     let streamed_id = id.clone();
-    let body = axum::body::Body::from_stream(async_stream::stream! {
+    tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut file = file;
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
             match file.read(&mut buffer).await {
                 Ok(0) => break,
-                Ok(read) => yield Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(&buffer[..read])),
+                Ok(read) => {
+                    // A full channel is the backpressure — the read waits, the
+                    // connection does not. A closed receiver means the client is
+                    // gone, so there is nothing left to read for.
+                    if tx
+                        .send(Bytes::copy_from_slice(&buffer[..read]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 Err(e) => {
-                    tracing::warn!(asset = %streamed_id, error = %e, "asset stream aborted mid-body");
-                    yield Err(e);
+                    logging::warn_meta(
+                        "assets",
+                        "asset stream aborted mid-body",
+                        logging::Meta::new()
+                            .field("asset", streamed_id.clone())
+                            .field("error", e.to_string()),
+                    );
                     break;
                 }
             }
         }
     });
-    Ok((
-        [
-            (header::CONTENT_TYPE, meta.mime.clone()),
-            (header::CONTENT_LENGTH, length.to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("inline; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"),
-            ),
-        ],
-        body,
-    )
-        .into_response())
+    Response::stream(StatusCode::OK, "application/octet-stream", rx)
+        .with_header("content-type", meta.mime.clone())
+        .with_header("content-length", meta.size.to_string())
+        .with_header(
+            "content-disposition",
+            format!("inline; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"),
+        )
 }
 
-pub async fn metadata(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<serde_json::Value>, Response> {
-    match state.assets.read(&id) {
-        Some(meta) => Ok(crate::ok(meta)),
-        None => Err(not_found(&id)),
+pub async fn metadata(state: Shared, request: &Request) -> Response {
+    let id = crate::param(request, "id");
+    match state.assets.read(id) {
+        Some(meta) => crate::ok(meta),
+        None => not_found(id),
     }
 }
 
-pub async fn delete_one(
-    State(state): State<Arc<AppState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Result<Json<serde_json::Value>, Response> {
-    match state.assets.delete(&id) {
-        Ok(true) => Ok(crate::ok(serde_json::json!({ "deleted": id }))),
-        Ok(false) => Err(not_found(&id)),
+pub async fn delete_one(state: Shared, request: &Request) -> Response {
+    let id = crate::param(request, "id");
+    match state.assets.delete(id) {
+        Ok(true) => crate::ok(serde_json::json!({ "deleted": id })),
+        Ok(false) => not_found(id),
         // A locked or read-only asset must not be reported as gone.
-        Err(e) => Err(server_error(&format!("cannot delete asset {id}: {e}"))),
+        Err(e) => server_error(&format!("cannot delete asset {id}: {e}")),
     }
 }
 
-pub async fn clear_all(State(state): State<Arc<AppState>>) -> Response {
-    match state.assets.clear() {
-        Ok(cleared) => crate::ok(serde_json::json!({ "cleared": cleared })).into_response(),
+pub async fn clear_all(state: Shared) -> Response {
+    // Clearing the cache is a full directory walk plus unlinks — blocking pool.
+    match nhttp::spawn_blocking(move || state.assets.clear()).await {
+        Ok(Ok(cleared)) => crate::ok(serde_json::json!({ "cleared": cleared })),
+        Ok(Err(e)) => server_error(&format!("cannot clear assets: {e}")),
         Err(e) => server_error(&format!("cannot clear assets: {e}")),
     }
 }
 
 fn not_found(id: &str) -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({ "success": false, "error": format!("asset not found: {id}") })),
-    )
-        .into_response()
+    crate::fail(StatusCode::NOT_FOUND, format!("asset not found: {id}"))
 }
 
 fn server_error(message: &str) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "success": false, "error": message })),
-    )
-        .into_response()
+    crate::fail(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
 /// Build the metadata a processor reports back, with the id already assigned.

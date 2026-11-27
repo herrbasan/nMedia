@@ -10,6 +10,7 @@ use std::io::Cursor;
 
 use image::{DynamicImage, ImageFormat, ImageReader};
 use serde::Deserialize;
+use crate::logging;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -358,7 +359,10 @@ fn decode_svg_with(bytes: &[u8], opts: &ImageOptions, work: &std::path::Path) ->
                 match decode_svg_chromium(bytes, work) {
                     Ok(img) => Ok(img),
                     Err(e) => {
-                        tracing::warn!("chromium SVG render failed ({e}); falling back to resvg");
+                        logging::warn(
+                            "image_processor",
+                            &format!("chromium SVG render failed ({e}); falling back to resvg"),
+                        );
                         decode_svg_resvg(bytes)
                     }
                 }
@@ -464,16 +468,20 @@ fn font_db() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
 
 fn decode_svg_resvg(bytes: &[u8]) -> Result<DynamicImage, String> {
     const MAX_SVG_EDGE: u32 = 8_192;
-    let mut options = resvg::usvg::Options::default();
-    // usvg's default font database is EMPTY. Without one, every <text> element is
-    // silently dropped: the first render of the storage charts came out with all
-    // boxes and arrows and not one label. It is loaded once per process — the
-    // walk parses every installed font, which is not per-render work.
-    options.fontdb = font_db();
-    // The charts style text with `font-family: var(--nc-font, Inter, "Segoe UI",
-    // ...)`; usvg does not resolve CSS variables, so the declaration is invalid
-    // and falls back here. Better a real sans than usvg's serif default.
-    options.font_family = "Segoe UI".to_string();
+    let options = resvg::usvg::Options {
+        // usvg's default font database is EMPTY. Without one, every <text> element
+        // is silently dropped: the first render of the storage charts came out
+        // with all boxes and arrows and not one label. It is loaded once per
+        // process — the walk parses every installed font, which is not
+        // per-render work.
+        fontdb: font_db(),
+        // The charts style text with `font-family: var(--nc-font, Inter, "Segoe
+        // UI", ...)`; usvg does not resolve CSS variables, so the declaration is
+        // invalid and falls back here. Better a real sans than usvg's serif
+        // default.
+        font_family: "Segoe UI".to_string(),
+        ..resvg::usvg::Options::default()
+    };
     let tree = resvg::usvg::Tree::from_data(bytes, &options)
         .map_err(|e| format!("cannot parse SVG: {e}"))?;
     let size = tree.size();

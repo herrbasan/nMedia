@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::sync::Notify;
+use crate::logging;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +27,9 @@ pub struct AudioOptions {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VideoOptions {
+    /// Accepted and carried for compatibility with the Node option set; the
+    /// acting mode arrives on the request, not inside the options object.
+    #[allow(dead_code)]
     pub mode: Option<String>,
     pub fps: Option<f64>,
     pub format: Option<String>,
@@ -59,10 +63,12 @@ fn configured(var: &str) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path);
     }
-    tracing::warn!(
-        variable = var,
-        path = %path.display(),
-        "configured binary is not a file; falling back to PATH"
+    logging::warn_meta(
+        "ffmpeg",
+        "configured binary is not a file; falling back to PATH",
+        logging::Meta::new()
+            .field("variable", var)
+            .field("path", path.display().to_string()),
     );
     None
 }

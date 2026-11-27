@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use crate::logging;
 
 #[derive(Debug, Clone, Default)]
 pub struct Engines {
@@ -70,20 +71,24 @@ fn probe_output(binary: &PathBuf, args: &[&str]) -> Option<String> {
     match Command::new(binary).args(args).output() {
         Ok(output) if output.status.success() => Some(String::from_utf8_lossy(&output.stdout).to_string()),
         Ok(output) => {
-            tracing::warn!(
-                binary = %binary.display(),
-                args = ?args,
-                status = %output.status,
-                "engine probe exited with a failure status; reporting no capability"
+            logging::warn_meta(
+                "engines",
+                "engine probe exited with a failure status; reporting no capability",
+                logging::Meta::new()
+                    .field("binary", binary.display().to_string())
+                    .field("args", format!("{args:?}"))
+                    .field("status", output.status.to_string()),
             );
             None
         }
         Err(e) => {
-            tracing::warn!(
-                binary = %binary.display(),
-                args = ?args,
-                error = %e,
-                "engine probe could not run; reporting no capability"
+            logging::warn_meta(
+                "engines",
+                "engine probe could not run; reporting no capability",
+                logging::Meta::new()
+                    .field("binary", binary.display().to_string())
+                    .field("args", format!("{args:?}"))
+                    .field("error", e.to_string()),
             );
             None
         }
