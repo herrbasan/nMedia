@@ -8,6 +8,9 @@ It replaces the earlier Node implementation of the same service. The HTTP
 contract is unchanged — the same endpoints, the same `{ success, data }`
 envelopes, the same option keys — so existing consumers did not move.
 
+Part of **The Machine**, the personal lab that precedes the open-source
+**n000b.org** platform.
+
 ## Run
 
 ```bash
@@ -16,7 +19,10 @@ cp config.example.json config.json      # then edit the paths
 target/release/nmedia-server.exe
 ```
 
-Listens on `127.0.0.1:3500` by default (`config.json` → `server.port`).
+Listens on `0.0.0.0:3500` by default (`config.json` → `server.host`, `server.port`;
+`NMEDIA_HOST` / `NMEDIA_PORT` override). **There is no built-in bearer auth yet** —
+anything that can reach the port can use it. If LAN exposure is unwanted, bind to
+loopback via `server.host: "127.0.0.1"` in `config.json` or `NMEDIA_HOST=127.0.0.1`.
 
 ## Configuration
 
@@ -107,14 +113,21 @@ GET  /v1/ws                  501 — progress travels over SSE
 
 Written to the ecosystem convention (`documentation/The Project/infra_nlogger.md`
 in MCP storage): `logs/main-0.log` as JSONL rolling at 10 MB into `main-1..9`,
-plus `logs/<session>.log` in human form. Stdout carries the same events, so a
-process manager capture and the files agree.
+plus one human-readable session file per run, `logs/ms-<id>.log` (the `ms` prefix
+is the service's session prefix). Stdout carries the same events, so a process
+manager capture and the files agree.
 
 ## Tests
 
 ```powershell
-powershell -NoProfile -File tests\compat.ps1     # 37 checks against a running service
+$env:NMEDIA_URL = "http://127.0.0.1:3500"     # required when the service runs on the default port
+powershell -NoProfile -File tests\compat.ps1  # contract suite against a running service
 ```
+
+`compat.ps1` walks the HTTP contract — health, capabilities, upload/process, image,
+audio, video, WebP magic bytes, SVG rasterisation — printing `passed=N failed=N`
+and exiting non-zero on any failure. Point `NMEDIA_URL` at a different host/port
+if the service is not local.
 
 `tests/render-charts.ps1` renders storage SVGs through both SVG engines;
 `tests/convert-to-testdir.ps1` converts files into a scratch directory with

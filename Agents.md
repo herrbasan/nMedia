@@ -125,6 +125,20 @@ stack uses. There is **no `axum`, no `tower-http`, no `tracing`**:
 - **Logging** follows the ecosystem convention; a file handle held open leaves the
   directory entry at size 0 on Windows, so files are opened per line.
 
+## Testing
+
+```powershell
+cargo test                                    # in-module unit tests, no service needed
+$env:NMEDIA_URL = "http://127.0.0.1:3500"     # default port; set it for the contract suite
+powershell -NoProfile -File tests\compat.ps1  # end-to-end HTTP contract against a running service
+```
+
+`cargo test` covers the self-contained pieces (option parsing, path allowlists,
+retention math, encoder selection). `tests/compat.ps1` needs a live service and
+asserts the endpoint contract, envelopes and binary outputs; it prints
+`passed=N failed=N` and exits non-zero on failure. Nothing in `tests/` starts or
+stops the service.
+
 ## Running
 
 ```bash
